@@ -30,8 +30,17 @@ thumbnail instead of guessing. `tools/mdp_inspect.py` dumps this structure for a
 </Mdiapp>
 ```
 
-* `Layer` elements are listed **bottom → top**.
+* `Layer` elements are listed **bottom → top**, and each folder comes **after** its children.
 * `bin` names the PAC chunk that holds the pixels.
+* `type` is `32bpp` (pixels), `folder`, or `text`.
+  * **Folders** have a `bin` name, but no chunk exists for it. Children point at their folder through
+    `parentId` (`-1` = top level). `mode="through"` is pass-through, the default; `mode="normal"` composites
+    the folder's contents as a group first.
+  * **Text layers** store the rendered text as ordinary tiles sized to the text box. They're positioned at
+    (`tofsx`, `tofsy`), not (`ofsx`, `ofsy`), which are 0. They also carry `font`, `rotRad`, `color` and a
+    `<Line text="…"/>` child, so they aren't self-closing.
+* `mode` uses short names: `normal`, `mul`, `dark`, `diff`, `color`, `hue`, `softlight`, and `through` for folders.
+* `checkerBG="false"` (the usual case) means the canvas is filled with `bgColorR/G/B`, and `"true"` means transparent.
 
 ## 3. Binary block: `PAC ` chunks until EOF
 
@@ -75,10 +84,12 @@ repeat tileCount:
   This is confirmed because many pixels have a color channel greater than their alpha, which can't happen in premultiplied data.
 * A tile goes at `(tileX × tileSize, tileY × tileSize)` inside the layer's `width × height` rect, and that rect sits at
   (`ofsx`, `ofsy`) on the canvas. Edge tiles are stored full size and cropped.
-* **Fully transparent tiles are left out.** Sparse layers store fewer tiles than the full grid.
+* **Fully transparent tiles are left out.** Sparse layers store fewer tiles than the full grid, and an
+  empty layer's payload is just `tileCount = 0` (4 bytes).
 
-Check: compositing the layers (normal blending, straight alpha) and downsampling matches the embedded thumbnail to
-within about 1.5/255 per channel, which is just resampling difference.
+Check: `build/mdprender --compare *.mdp` renders each file and compares it with its embedded thumbnail.
+In a set of 99 real files, 85 match within 5/255 per channel. Most of the rest is just a difference in
+how the image is shrunk.
 
 ## Not yet verified
 
@@ -89,11 +100,14 @@ The renderer falls back to the embedded thumbnail for:
 * layers with `masking="true"`. What this attribute (and `maskingType`) does hasn't been confirmed; it's assumed to be some kind of mask
 * blend-mode names other than those in `MDPDocument.blendMode(_:)`
 
+* rotated text layers (`rotRad` ≠ 0)
+
 These are rendered on a best-guess basis:
 
-* blend modes other than `normal`, which are mapped to CoreGraphics modes by name
-* clipping layers, which are masked by the alpha of the nearest non-clipping layer below
-* folders: visibility and opacity are inherited, and folder blend modes are ignored
-* `checkerBG="true"`, which is treated as a transparent background (otherwise `bgColor*` is filled)
+* blend modes are mapped to the closest CoreGraphics mode. Names not yet seen in a file (`add`, `screen`,
+  `overlay`, `light`, `burn`, `dodge`, …) are guesses based on the short-name pattern.
+* a clipping layer is masked by the nearest non-clipping layer (or folder) below it. When that's a folder,
+  FireAlpaca seems to use its contents' pixel alpha before layer opacity, which isn't replicated, so
+  colors can differ slightly there.
 
 Sample files that use these features are very welcome. Open an issue and attach one.

@@ -18,7 +18,9 @@ struct MDPLayer {
     var visible, clipping, masking: Bool
     var ofsx, ofsy, width, height: Int
     var binType: Int
-    var bin: String?   // nil for folders
+    var bin: String?
+    var isFolder: Bool   // type="folder": has a `bin` name but no pixel chunk
+    var isRotatedText: Bool
 }
 
 final class MDPDocument {
@@ -55,11 +57,15 @@ final class MDPDocument {
         thumbHeight = xml.thumb.int("height")
         thumbBin = xml.thumb["bin"] ?? "thumb"
         layers = xml.layers.map { a in
-            MDPLayer(id: a.int("id", -1), parentId: a.int("parentId", -1), name: a["name"] ?? "",
+            // Text layers store pre-rendered pixels for the text box, positioned by tofsx/tofsy.
+            let isText = a["type"] == "text"
+            return MDPLayer(id: a.int("id", -1), parentId: a.int("parentId", -1), name: a["name"] ?? "",
                      mode: a["mode"] ?? "normal", alpha: a.int("alpha", 255),
                      visible: a.bool("visible", true), clipping: a.bool("clipping"), masking: a.bool("masking"),
-                     ofsx: a.int("ofsx"), ofsy: a.int("ofsy"), width: a.int("width"), height: a.int("height"),
-                     binType: a.int("binType", -1), bin: a["bin"])
+                     ofsx: isText ? a.int("tofsx") : a.int("ofsx"), ofsy: isText ? a.int("tofsy") : a.int("ofsy"),
+                     width: a.int("width"), height: a.int("height"),
+                     binType: a.int("binType", -1), bin: a["bin"], isFolder: a["type"] == "folder",
+                     isRotatedText: isText && (Double(a["rotRad"] ?? "0") ?? 0) != 0)
         }
 
         // PAC chunks run from the end of the XML to EOF.
@@ -80,7 +86,8 @@ final class MDPDocument {
         guard thumbWidth > 0, thumbHeight > 0 else { throw MDPError("no thumbnail") }
         let bytes = try chunkPayload(thumbBin)
         guard bytes.count >= thumbWidth * thumbHeight * 4 else { throw MDPError("short thumbnail") }
-        return try Raster(width: thumbWidth, height: thumbHeight, bytes: bytes.prefix(thumbWidth * thumbHeight * 4)).image()
+        return try Raster(x: 0, y: 0, width: thumbWidth, height: thumbHeight,
+                          bytes: NSMutableData(data: bytes.prefix(thumbWidth * thumbHeight * 4))).image()
     }
 
     /// Composites all visible layers, scaled so the long side is ≤ `maxPixelSize`.
@@ -88,55 +95,14 @@ final class MDPDocument {
     func composite(maxPixelSize: Int? = nil) throws -> CGImage {
         guard width * height <= Self.maxPixels else { throw MDPError("canvas too large") }
         let scale = maxPixelSize.map { min(1, Double($0) / Double(max(width, height))) } ?? 1
-        let outW = max(1, Int((Double(width) * scale).rounded()))
-        let outH = max(1, Int((Double(height) * scale).rounded()))
-        guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { throw MDPError("could not create bitmap") }
-        ctx.interpolationQuality = .high
-        ctx.scaleBy(x: CGFloat(outW) / CGFloat(width), y: CGFloat(outH) / CGFloat(height))
-
-        if !checkerBG { // Assumption: checkerBG == true means "transparent background".
+        let renderer = Renderer(doc: self, outW: max(1, Int((Double(width) * scale).rounded())),
+                                outH: max(1, Int((Double(height) * scale).rounded())))
+        let ctx = try renderer.makeContext()
+        if !checkerBG { // checkerBG="true" means a transparent background
             ctx.setFillColor(red: CGFloat(bgColor.r) / 255, green: CGFloat(bgColor.g) / 255, blue: CGFloat(bgColor.b) / 255, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.fill(renderer.canvasRect)
         }
-
-        // Group each non-clipping layer with the clipping layers stacked directly above it.
-        var groups: [(base: MDPLayer, clips: [MDPLayer])] = []
-        for layer in layers where layer.bin != nil {
-            if layer.clipping, !groups.isEmpty { groups[groups.count - 1].clips.append(layer) }
-            else if !layer.clipping { groups.append((layer, [])) }
-        }
-
-        for (base, clips) in groups {
-            guard let baseAlpha = effectiveAlpha(base) else { continue }
-            let raster = try decodeLayer(base)
-            ctx.saveGState()
-            ctx.setAlpha(baseAlpha)
-            ctx.setBlendMode(try Self.blendMode(base.mode))
-            let visibleClips = clips.filter { effectiveAlpha($0) != nil }
-            if visibleClips.isEmpty {
-                ctx.draw(try raster.image(), in: rect(base))
-            } else {
-                // Clipping layers only show where the base layer has alpha.
-                let mask = try raster.alphaMask()
-                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-                ctx.setAlpha(1)
-                ctx.setBlendMode(.normal)
-                ctx.draw(try raster.image(), in: rect(base))
-                for clip in visibleClips {
-                    ctx.saveGState()
-                    ctx.clip(to: rect(base), mask: mask)
-                    ctx.setAlpha(effectiveAlpha(clip)!)
-                    ctx.setBlendMode(try Self.blendMode(clip.mode))
-                    ctx.draw(try decodeLayer(clip).image(), in: rect(clip))
-                    ctx.restoreGState()
-                }
-                ctx.endTransparencyLayer()
-            }
-            ctx.restoreGState()
-        }
+        try renderer.render(renderer.children(of: -1), into: ctx)
         guard let out = ctx.makeImage() else { throw MDPError("could not create image") }
         return out
     }
@@ -149,44 +115,132 @@ final class MDPDocument {
 
     // MARK: - Internals
 
-    /// Layer rect in CoreGraphics' bottom-left canvas coordinates.
-    private func rect(_ l: MDPLayer) -> CGRect {
-        CGRect(x: l.ofsx, y: height - l.ofsy - l.height, width: l.width, height: l.height)
-    }
+    /// Draws the layer tree. Layers are listed bottom → top, with each folder listed after its children.
+    private struct Renderer {
+        let doc: MDPDocument
+        let outW, outH: Int
+        var canvasRect: CGRect { CGRect(x: 0, y: 0, width: doc.width, height: doc.height) }
 
-    /// Opacity after applying folder ancestry, or nil if the layer (or a parent folder) is hidden.
-    private func effectiveAlpha(_ layer: MDPLayer) -> CGFloat? {
-        var alpha = CGFloat(layer.alpha) / 255
-        var current: MDPLayer? = layer
-        for _ in 0 ..< 64 { // depth limit guards against parentId cycles
-            guard let l = current else { break }
-            guard l.visible else { return nil }
-            if l.id != layer.id { alpha *= CGFloat(l.alpha) / 255 }
-            current = l.parentId >= 0 ? layers.first { $0.id == l.parentId } : nil
+        /// Direct children of a folder, bottom → top. Layers whose parent is missing count as top-level.
+        func children(of parent: Int) -> [MDPLayer] {
+            let ids = Set(doc.layers.map(\.id))
+            return doc.layers.filter { $0.parentId == parent || (parent == -1 && !ids.contains($0.parentId)) }
         }
-        return alpha
+
+        /// A transparent output-sized bitmap whose user space is canvas pixels with a bottom-left origin.
+        func makeContext() throws -> CGContext {
+            guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { throw MDPError("could not create bitmap") }
+            ctx.interpolationQuality = .high
+            ctx.scaleBy(x: CGFloat(outW) / CGFloat(doc.width), y: CGFloat(outH) / CGFloat(doc.height))
+            return ctx
+        }
+
+        /// Renders sibling layers in order. A clipping layer clips to the nearest non-clipping sibling
+        /// below it, whether that's a pixel layer or a folder.
+        func render(_ nodes: [MDPLayer], into ctx: CGContext, opacity: CGFloat = 1, depth: Int = 0) throws {
+            guard depth < 64 else { throw MDPError("folders nested too deeply") }
+            var i = 0
+            while i < nodes.count {
+                let base = nodes[i]
+                var clips: [MDPLayer] = []
+                i += 1
+                while i < nodes.count, nodes[i].clipping {
+                    if nodes[i].visible { clips.append(nodes[i]) }
+                    i += 1
+                }
+                // A hidden base hides its clipping layers too.
+                guard base.visible, !base.clipping else { continue }
+                let alpha = opacity * CGFloat(base.alpha) / 255
+
+                if clips.isEmpty, base.isFolder, base.mode == "through" {
+                    // Pass-through folder: children blend straight into what's below.
+                    try render(children(of: base.id), into: ctx, opacity: alpha, depth: depth + 1)
+                } else if clips.isEmpty {
+                    try draw(base, into: ctx, alpha: alpha, mode: try MDPDocument.blendMode(base.mode), depth: depth)
+                } else {
+                    // Clip group: draw the base on its own, then each clipping layer masked by the base's alpha.
+                    let group = try makeContext()
+                    try draw(base, into: group, alpha: 1, mode: .normal, depth: depth)
+                    let mask = try alphaMask(of: group)
+                    for clip in clips {
+                        group.saveGState()
+                        group.clip(to: canvasRect, mask: mask)
+                        try draw(clip, into: group, alpha: CGFloat(clip.alpha) / 255,
+                                 mode: try MDPDocument.blendMode(clip.mode), depth: depth)
+                        group.restoreGState()
+                    }
+                    try drawImage(of: group, into: ctx, alpha: alpha, mode: try MDPDocument.blendMode(base.mode))
+                }
+            }
+        }
+
+        /// Draws one pixel layer, or one folder as an isolated group, with the given opacity and blend mode.
+        private func draw(_ node: MDPLayer, into ctx: CGContext, alpha: CGFloat, mode: CGBlendMode, depth: Int) throws {
+            if node.isFolder {
+                let group = try makeContext()
+                try render(children(of: node.id), into: group, depth: depth + 1)
+                try drawImage(of: group, into: ctx, alpha: alpha, mode: mode)
+            } else if let raster = try doc.decodeLayer(node) { // nil = empty layer
+                ctx.saveGState()
+                ctx.setAlpha(alpha)
+                ctx.setBlendMode(mode)
+                ctx.draw(try raster.image(), in: CGRect(x: raster.x, y: doc.height - raster.y - raster.height,
+                                                        width: raster.width, height: raster.height))
+                ctx.restoreGState()
+            }
+        }
+
+        private func drawImage(of group: CGContext, into ctx: CGContext, alpha: CGFloat, mode: CGBlendMode) throws {
+            guard let image = group.makeImage() else { throw MDPError("could not create group image") }
+            ctx.saveGState()
+            ctx.setAlpha(alpha)
+            ctx.setBlendMode(mode)
+            ctx.draw(image, in: canvasRect)
+            ctx.restoreGState()
+        }
+
+        /// The context's alpha channel as a DeviceGray image (white = opaque), for `clip(to:mask:)`.
+        private func alphaMask(of ctx: CGContext) throws -> CGImage {
+            guard let src = ctx.data?.assumingMemoryBound(to: UInt8.self) else { throw MDPError("no bitmap data") }
+            let gray = NSMutableData(length: outW * outH)!
+            let g = gray.mutableBytes.assumingMemoryBound(to: UInt8.self)
+            for y in 0 ..< outH { // BGRA little-endian: alpha is byte 3
+                let row = src + y * ctx.bytesPerRow
+                for x in 0 ..< outW { g[y * outW + x] = row[x * 4 + 3] }
+            }
+            guard let img = CGImage(width: outW, height: outH, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: outW,
+                                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
+                                    provider: CGDataProvider(data: gray)!, decode: nil,
+                                    shouldInterpolate: false, intent: .defaultIntent)
+            else { throw MDPError("could not create mask") }
+            return img
+        }
     }
 
     static func blendMode(_ name: String) throws -> CGBlendMode {
-        // Only "normal" is verified against a real file; the rest are the app's UI names.
+        // Names seen in real files: normal, through (folders), mul, dark, diff, color, hue, softlight.
+        // The rest follow the same short-name pattern; long forms are accepted too.
         switch name.lowercased() {
-        case "normal": return .normal
-        case "multiply": return .multiply
+        case "normal", "through": return .normal
+        case "mul", "multiply": return .multiply
         case "screen": return .screen
         case "overlay": return .overlay
         case "add": return .plusLighter
-        case "darken": return .darken
-        case "lighten": return .lighten
-        case "difference": return .difference
-        case "exclusion": return .exclusion
+        case "dark", "darken": return .darken
+        case "light", "lighten": return .lighten
+        case "diff", "difference": return .difference
+        case "excl", "exclusion": return .exclusion
         case "hardlight": return .hardLight
         case "softlight": return .softLight
         case "burn": return .colorBurn
         case "dodge": return .colorDodge
         case "hue": return .hue
-        case "saturation": return .saturation
+        case "sat", "saturation": return .saturation
         case "color": return .color
-        case "luminosity": return .luminosity
+        case "lum", "luminosity": return .luminosity
         default: throw MDPError("unsupported blend mode '\(name)'")
         }
     }
@@ -201,40 +255,52 @@ final class MDPDocument {
         }
     }
 
-    /// Decodes a tiled (`binType="2"`) 32bpp layer.
-    private func decodeLayer(_ l: MDPLayer) throws -> Raster {
+    /// Decodes a tiled (`binType="2"`) 32bpp layer, cropped to the area its tiles cover.
+    /// Returns nil for an empty layer (stored as just `tileCount = 0`).
+    fileprivate func decodeLayer(_ l: MDPLayer) throws -> Raster? {
+        guard !l.isRotatedText else { throw MDPError("rotated text layers are unsupported") }
         guard !l.masking else { throw MDPError("layers with masking=\"true\" are unsupported (meaning unconfirmed)") }
         guard l.binType == 2, let bin = l.bin else { throw MDPError("unsupported binType \(l.binType)") }
-        guard l.width > 0, l.height > 0, l.width * l.height <= Self.maxPixels else { throw MDPError("bad layer size") }
         let p = try chunkPayload(bin)
+        guard p.count >= 4 else { throw MDPError("truncated layer") }
+        let tileCount = Int(p.u32(0))
+        if tileCount == 0 { return nil }
         guard p.count >= 8 else { throw MDPError("truncated layer") }
-        let tileCount = Int(p.u32(0)), ts = Int(p.u32(4))
+        let ts = Int(p.u32(4))
         guard (1 ... 4096).contains(ts) else { throw MDPError("bad tile size \(ts)") }
 
-        var raster = Raster(width: l.width, height: l.height, bytes: Data(count: l.width * l.height * 4)) // transparent
+        // Pass 1: read the tile directory (positions in layer coordinates, zlib ranges).
+        var tiles: [(x: Int, y: Int, range: Range<Int>)] = []
         var off = 8
         for _ in 0 ..< tileCount {
             guard off + 16 <= p.count else { throw MDPError("truncated tile") }
             let tx = Int(p.u32(off)), ty = Int(p.u32(off + 4)), method = p.u32(off + 8), length = Int(p.u32(off + 12))
             off += 16
             guard method == 0, off + length <= p.count else { throw MDPError("bad tile") }
-            // `expected` makes non-32bpp tiles (8bpp/1bpp, unverified) fail here.
-            let tile = try Self.inflate(p.subdata(in: off ..< off + length), expected: ts * ts * 4)
+            if tx * ts < l.width, ty * ts < l.height { tiles.append((tx * ts, ty * ts, off ..< off + length)) }
             off += length + (4 - length % 4) % 4 // tiles are 4-byte aligned
+        }
+        guard !tiles.isEmpty else { return nil }
 
-            let x0 = tx * ts, y0 = ty * ts
-            guard x0 < l.width, y0 < l.height else { continue }
-            let rowBytes = min(ts, l.width - x0) * 4
-            raster.bytes.withUnsafeMutableBytes { dst in
-                tile.withUnsafeBytes { src in
-                    for r in 0 ..< min(ts, l.height - y0) {
-                        (dst.baseAddress! + ((y0 + r) * l.width + x0) * 4)
-                            .copyMemory(from: src.baseAddress! + r * ts * 4, byteCount: rowBytes)
-                    }
+        // Pass 2: inflate into a buffer covering just the tiles' bounding box.
+        let minX = tiles.map(\.x).min()!, minY = tiles.map(\.y).min()!
+        let maxX = min(l.width, tiles.map(\.x).max()! + ts), maxY = min(l.height, tiles.map(\.y).max()! + ts)
+        let w = maxX - minX, h = maxY - minY
+        guard w * h <= Self.maxPixels else { throw MDPError("layer too large") }
+        let buffer = NSMutableData(length: w * h * 4)! // zero-filled = transparent
+        let dst = buffer.mutableBytes
+        for t in tiles {
+            // `expected` makes non-32bpp tiles (8bpp/1bpp, unverified) fail here.
+            let tile = try Self.inflate(p.subdata(in: t.range), expected: ts * ts * 4)
+            let rowBytes = min(ts, maxX - t.x) * 4
+            tile.withUnsafeBytes { src in
+                for r in 0 ..< min(ts, maxY - t.y) {
+                    (dst + ((t.y - minY + r) * w + (t.x - minX)) * 4)
+                        .copyMemory(from: src.baseAddress! + r * ts * 4, byteCount: rowBytes)
                 }
             }
         }
-        return raster
+        return Raster(x: l.ofsx + minX, y: l.ofsy + minY, width: w, height: h, bytes: buffer)
     }
 
     /// zlib inflate. Compression's COMPRESSION_ZLIB is raw DEFLATE, so skip the 2-byte zlib header.
@@ -255,28 +321,18 @@ final class MDPDocument {
 // MARK: - Raster (BGRA, straight alpha, top-down rows)
 
 private struct Raster {
+    let x, y: Int            // top-left position on the canvas
     let width, height: Int
-    var bytes: Data
+    let bytes: NSMutableData // CFData-compatible, so CoreGraphics uses it without copying
 
     func image() throws -> CGImage {
         // .first + little-endian = B,G,R,A in memory, non-premultiplied.
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         guard let img = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                                 space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info,
-                                provider: CGDataProvider(data: bytes as CFData)!, decode: nil,
+                                provider: CGDataProvider(data: bytes)!, decode: nil,
                                 shouldInterpolate: true, intent: .defaultIntent)
         else { throw MDPError("could not create layer image") }
-        return img
-    }
-
-    /// Alpha channel as a DeviceGray image (white = opaque), for `CGContext.clip(to:mask:)`.
-    func alphaMask() throws -> CGImage {
-        let gray = bytes.withUnsafeBytes { src in Data((0 ..< width * height).map { src[$0 * 4 + 3] }) }
-        guard let img = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
-                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
-                                provider: CGDataProvider(data: gray as CFData)!, decode: nil,
-                                shouldInterpolate: true, intent: .defaultIntent)
-        else { throw MDPError("could not create mask") }
         return img
     }
 }
